@@ -203,7 +203,8 @@ def check(frames):
     exe = os.path.join(tempfile.gettempdir(), "lump_vec_check")
     src = os.path.join(ROOT, "tools", "vec_check.cpp"); hdr = os.path.join(ROOT, "firmware", "src", "vec.h")
     if not os.path.exists(exe) or os.path.getmtime(exe) < max(os.path.getmtime(src), os.path.getmtime(hdr)):
-        subprocess.run(["clang++", "-O2", "-std=c++17", "-I", os.path.dirname(hdr), src, "-o", exe], check=True)
+        cxx = os.environ.get("CXX") or next((c for c in ("clang++", "c++", "g++") if shutil.which(c)), "clang++")
+        subprocess.run([cxx, "-O2", "-std=c++17", "-I", os.path.dirname(hdr), src, "-o", exe], check=True)
     feed = b"".join(struct.pack("<I", len(v)) + v + rgba for v, rgba in frames)
     res = subprocess.run([exe], input=feed, capture_output=True, check=True).stdout.decode().split("\n")
     return [(float(a), int(b), c == "1") for a, b, c in (line.split() for line in res if line)]
