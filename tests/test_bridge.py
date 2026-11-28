@@ -386,12 +386,12 @@ class GagSoundTest(unittest.TestCase):
         self.assertTrue(self.s.play_gag("tap_shock_idle"))
         d, cmd = self.fire()
         self.assertAlmostEqual(d, bridge.GAG_LEAD - bridge.AFPLAY_LAG)
-        self.assertEqual(cmd, ["afplay", "-v", "0.4", os.path.join(self.dir, "tap_shock.wav")])
+        self.assertEqual(cmd, bridge.player_cmd(0.4, os.path.join(self.dir, "tap_shock.wav")))
 
     def test_volume_is_read_when_the_sound_starts(self):
         self.s.play_gag("tap_shock_working")
         self.write({"enabled": True, "volume": 1.7})
-        self.assertEqual(self.fire()[1][2], "1.7")
+        self.assertIn("1.7", self.fire()[1])
 
     def test_meeting_alarm_prep_has_its_own_sound_and_startle_has_no_lead(self):
         self.s.play_gag("tap_prep_meeting"); self.assertTrue(self.fire()[1][3].endswith("tap_prep_alarm.wav"))
@@ -650,6 +650,15 @@ class TwoAccounts(BridgeTest):
         self.assertEqual(self.b.usage["work:five_hour"]["pct"], 85)
         self.assertAlmostEqual(self.b.usage_frac(NOON), 0.85)
 
+    def test_app_reading_keeps_only_a_reset_time_still_ahead(self):
+        self.b.set_usage({"seven_day": {"used_percentage": 30, "resets_at": NOON + 3600}})
+        self.b.set_usage({"seven_day": {"used_percentage": 31, "resets_at": None}}, source="app")
+        self.assertEqual(self.b.usage["seven_day"]["resets"], NOON + 3600)
+        self.clock.t = NOON + 7200                            # the status line's reset time has passed
+        self.b.set_usage({"seven_day": {"used_percentage": 2, "resets_at": None}}, source="app")
+        self.assertIsNone(self.b.usage["seven_day"]["resets"])
+        self.assertAlmostEqual(self.b.usage_frac(NOON + 7200), 0.02)       # the new reading counts
+
     def test_each_copy_of_the_app_has_its_own_chats(self):
         self.pages.snapshot({"trusted": True, "copies": [self.copy("personal", "Plans - Claude"),
                                                          self.copy("work", "Plans - Claude", buttons=["Stop response"])]})
@@ -719,9 +728,29 @@ class FocusAcrossAccounts(unittest.TestCase):
 
     def test_front_account_from_lsappinfo(self):
         with mock.patch.object(bridge, "account_of_pid", lambda pid: "work" if pid == 7 else "personal"):
-            self.assertEqual(self.f._front_account('"CFBundleIdentifier"="com.anthropic.claudefordesktop"\n"pid"=7'), "work")
-            self.assertEqual(self.f._front_account('"CFBundleIdentifier"="com.anthropic.claudefordesktop"\n"pid"=8'), "personal")
-            self.assertIsNone(self.f._front_account('"CFBundleIdentifier"="com.apple.Terminal"\n"pid"=9'))
+            self.assertEqual(self.f._front_account(*bridge.parse_lsappinfo('"CFBundleIdentifier"="com.anthropic.claudefordesktop"\n"pid"=7')), "work")
+            self.assertEqual(self.f._front_account(*bridge.parse_lsappinfo('"CFBundleIdentifier"="com.anthropic.claudefordesktop"\n"pid"=8')), "personal")
+            self.assertIsNone(self.f._front_account(*bridge.parse_lsappinfo('"CFBundleIdentifier"="com.apple.Terminal"\n"pid"=9')))
+
+    def test_front_account_from_xprop(self):
+        with mock.patch.object(bridge, "account_of_pid", lambda pid: "personal"):
+            claude = 'WM_CLASS(STRING) = "com.anthropic.claude", "com.anthropic.Claude"\n_NET_WM_PID(CARDINAL) = 4242\n'
+            self.assertEqual(bridge.parse_xprop(claude), ("com.anthropic.claude", 4242))
+            self.assertEqual(self.f._front_account(*bridge.parse_xprop(claude)), "personal")
+            self.assertIsNone(self.f._front_account(*bridge.parse_xprop('WM_CLASS(STRING) = "Navigator", "firefox-esr"\n')))
+            self.assertIsNone(self.f._front_account(None, None))
+
+
+class PlatformTest(unittest.TestCase):
+    def test_player_on_mac(self):
+        self.assertEqual(bridge.player_cmd(0.4, "a.wav", mac=True), ["afplay", "-v", "0.4", "a.wav"])
+
+    def test_player_on_linux_prefers_pipewire(self):
+        has = lambda *names: (lambda n: n in names)
+        self.assertEqual(bridge.player_cmd(0.4, "a.wav", mac=False, which=has("pw-play", "paplay")), ["pw-play", "--volume", "0.4", "a.wav"])
+        self.assertEqual(bridge.player_cmd(0.5, "a.wav", mac=False, which=has("paplay")), ["paplay", "--volume=32768", "a.wav"])
+        self.assertEqual(bridge.player_cmd(0.5, "a.wav", mac=False, which=has("aplay")), ["aplay", "-q", "a.wav"])
+        self.assertIsNone(bridge.player_cmd(0.5, "a.wav", mac=False, which=has()))
 
 
 if __name__ == "__main__":

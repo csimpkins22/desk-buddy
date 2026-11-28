@@ -8,6 +8,7 @@
 # Uninstall: tools/install_bridge.sh --uninstall
 set -euo pipefail
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
+if [ "$(uname -s)" = Linux ]; then exec "$ROOT/tools/install_bridge_linux.sh" "$@"; fi
 RT="$HOME/.desk-buddy"
 LABEL="com.deskbuddy.bridge"
 PLIST="$HOME/Library/LaunchAgents/$LABEL.plist"
