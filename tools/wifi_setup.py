@@ -1,10 +1,10 @@
 """Put Lump on your Wi-Fi.
 
-Run it yourself with the board plugged into the Mac by USB (data cable):
+Run it yourself with the board plugged into your Mac or Linux machine by USB (data cable):
     ~/.desk-buddy/venv/bin/python tools/wifi_setup.py          # set up / change network
     ~/.desk-buddy/venv/bin/python tools/wifi_setup.py --forget # turn Wi-Fi off again
 
-It asks for the network name and password (the password isn't shown, logged or saved on the Mac:
+It asks for the network name and password (the password isn't shown, logged or saved on the computer:
 it goes straight over USB into the board's own flash), makes a pairing token so only your
 bridge can drive him over the network, and tells him your time zone so he can keep time from
 the internet. The token goes into ~/.desk-buddy/config.json for the bridge.
@@ -18,6 +18,34 @@ HOME = os.path.expanduser("~/.desk-buddy")
 CONFIG = os.path.join(HOME, "config.json")
 BRIDGE = "com.deskbuddy.bridge"
 BRIDGE_PLIST = os.path.expanduser(f"~/Library/LaunchAgents/{BRIDGE}.plist")
+BRIDGE_UNIT = "deskbuddy-bridge.service"          # the Linux systemd user service
+IS_MAC = sys.platform == "darwin"
+
+
+def usb_ports():
+    if IS_MAC:
+        return sorted(glob.glob("/dev/cu.usbmodem*"))
+    return sorted(glob.glob("/dev/ttyACM*") + glob.glob("/dev/ttyUSB*"))   # cdc_acm / vendor CH343 driver
+
+
+def run(cmd, timeout=10):
+    """Run a helper command, quietly; None if it isn't installed."""
+    try:
+        return subprocess.run(cmd, capture_output=True, text=True, timeout=timeout)
+    except (OSError, subprocess.TimeoutExpired):
+        return None
+
+
+def pause_bridge():
+    """The bridge holds the USB port: stop it. Returns a function that starts it again."""
+    if IS_MAC:
+        run(["launchctl", "bootout", f"gui/{os.getuid()}/{BRIDGE}"])
+        return lambda: run(["launchctl", "bootstrap", f"gui/{os.getuid()}", BRIDGE_PLIST])
+    r = run(["systemctl", "--user", "-q", "is-active", BRIDGE_UNIT])
+    if r is None or r.returncode != 0:
+        return lambda: None                         # not installed or not running: leave it be
+    run(["systemctl", "--user", "stop", BRIDGE_UNIT])
+    return lambda: run(["systemctl", "--user", "start", BRIDGE_UNIT])
 
 
 def posix_tz():
@@ -32,12 +60,16 @@ def posix_tz():
 
 
 def current_ssid():
-    try:
-        out = subprocess.run(["ipconfig", "getsummary", "en0"], capture_output=True, text=True, timeout=3).stdout
-        m = re.search(r"^\s*SSID : (.+)$", out, re.M)
+    if IS_MAC:
+        r = run(["ipconfig", "getsummary", "en0"], timeout=3)
+        m = r and re.search(r"^\s*SSID : (.+)$", r.stdout, re.M)
         return m.group(1).strip() if m and "redacted" not in m.group(1) else ""
-    except Exception:
-        return ""
+    r = run(["nmcli", "-t", "-f", "active,ssid", "dev", "wifi"], timeout=3)     # NetworkManager
+    for row in (r.stdout.splitlines() if r and r.returncode == 0 else []):
+        if row.startswith("yes:"):
+            return row[4:].replace("\\:", ":")
+    r = run(["iwgetid", "-r"], timeout=3)                                        # wireless-tools
+    return r.stdout.strip() if r and r.returncode == 0 else ""
 
 
 def read_lines(ser, until, secs):
@@ -58,9 +90,11 @@ def read_lines(ser, until, secs):
 
 def main():
     forget = "--forget" in sys.argv
-    ports = sorted(glob.glob("/dev/cu.usbmodem*"))
+    ports = usb_ports()
     if not ports:
         sys.exit("Lump isn't plugged in by USB (needs a data cable).")
+    if not os.access(ports[0], os.R_OK | os.W_OK):
+        sys.exit(f"Can't open {ports[0]}: add yourself to the dialout group (uucp on Arch), then log out and back in.")
     cfg = {}
     if os.path.exists(CONFIG):
         with open(CONFIG) as f:
@@ -81,7 +115,7 @@ def main():
         line = f"w {ssid}\t{password}\t{token}\t{tz}"
 
     # the bridge holds the USB port: pause it while we talk to the board
-    subprocess.run(["launchctl", "bootout", f"gui/{os.getuid()}/{BRIDGE}"], capture_output=True)
+    resume_bridge = pause_bridge()
     time.sleep(1)
     try:
         ser = serial.Serial(); ser.port, ser.baudrate, ser.timeout = ports[0], 115200, 0.3
@@ -116,13 +150,13 @@ def main():
             time.sleep(1)
         ser.close()
         if status and "wifi=connected" in status:
-            print("\nLump is on Wi-Fi. Unplug him from the Mac and power him from any USB charger:")
+            print("\nLump is on Wi-Fi. Unplug him from the computer and power him from any USB charger:")
             print("the bridge will find him at lump.local within a few seconds.")
         else:
             print("\nHe saved the details but hasn't joined yet. Check the network name and password")
             print("(and that it's a 2.4 GHz network), then run this again.")
     finally:
-        subprocess.run(["launchctl", "bootstrap", f"gui/{os.getuid()}", BRIDGE_PLIST], capture_output=True)
+        resume_bridge()
 
 
 if __name__ == "__main__":

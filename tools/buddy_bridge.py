@@ -44,8 +44,17 @@ Extras for debugging:  GET /status   POST /cmd  (body: a raw command such as "s 
                        (play tap_<gag>_<mood> plays a gag's sound, e.g. play tap_shock_idle)
 Install as a login item with tools/install_bridge.sh.
 """
-import glob, http.server, json, logging, logging.handlers, os, random, re, subprocess, sys, threading, time, wave
+import glob, http.server, json, logging, logging.handlers, os, random, re, shutil, subprocess, sys, threading, time, wave
 import serial
+
+# The bridge runs on macOS (the original home) and Linux. Everything that differs is in this block
+# and the few helpers right below it: serial port names, the Claude app's folders, the sound player
+# and how to tell which app is in front.
+IS_MAC = sys.platform == "darwin"
+XDG_CONFIG = os.environ.get("XDG_CONFIG_HOME") or os.path.expanduser("~/.config")
+CLAUDE_APP_IDS = {"com.anthropic.claudefordesktop",      # macOS bundle id
+                  "com.anthropic.claude"}                # Linux WM_CLASS
+SLACK_APP_IDS = {"com.tinyspeck.slackmacgap", "slack"}
 
 HTTP_PORT = 47823
 HOME = os.environ.get("DESKBUDDY_HOME") or os.path.expanduser("~/.desk-buddy")   # tests point this elsewhere
@@ -104,7 +113,7 @@ FIDGET_EVERY = (5 * 60, 15 * 60)
 # the moment a gag starts. Each sound is timed from the gag's first drawing, which comes GAG_LEAD after
 # that (his way in from the mood is padded to 12 frames at 24 fps); the night startle has no way in.
 GAG_LEAD = 0.5
-AFPLAY_LAG = 0.05                       # afplay takes a moment to start making sound
+AFPLAY_LAG = 0.05                       # the player (afplay, pw-play) takes a moment to start making sound
 # Heartbeat: "h <seconds since local midnight>" every HEARTBEAT_EVERY. If the board hears nothing
 # for a minute (bridge crashed, Mac asleep, USB power only) he goes his own way: idle and fidgeting,
 # asleep at night, with a little unplugged-cable mark. The heartbeat also tells him the time.
@@ -166,8 +175,57 @@ log.setLevel(logging.INFO)
 _h = logging.handlers.RotatingFileHandler(os.path.join(HOME, "bridge.log"), maxBytes=500_000, backupCount=2)
 _h.setFormatter(logging.Formatter("%(asctime)s %(message)s"))
 log.addHandler(_h)
-if sys.stderr.isatty():          # under launchd stderr is bridge.out, which only needs crashes
+if sys.stderr.isatty():          # under launchd/systemd stderr is bridge.out, which only needs crashes
     log.addHandler(logging.StreamHandler())
+
+
+def player_cmd(volume, path, mac=None, which=shutil.which):
+    """The command that plays a WAV at `volume` (1.0 = as rendered), or None if there's no player.
+    macOS: afplay. Linux: pw-play (PipeWire), else paplay (PulseAudio), else aplay (no volume)."""
+    if IS_MAC if mac is None else mac:
+        return ["afplay", "-v", str(volume), path]
+    if which("pw-play"):
+        return ["pw-play", "--volume", str(volume), path]
+    if which("paplay"):
+        return ["paplay", f"--volume={max(0, min(65536, round(float(volume) * 65536)))}", path]
+    if which("aplay"):
+        return ["aplay", "-q", path]
+    return None
+
+
+def parse_lsappinfo(info):
+    """(bundle id, pid) from `lsappinfo info -only bundleid -only pid` output."""
+    m, p = re.search(r'"CFBundleIdentifier"="([^"]*)"', info), re.search(r'"pid"=(\d+)', info)
+    return (m.group(1).lower() if m else None), (int(p.group(1)) if p else None)
+
+
+def parse_xprop(info):
+    """(WM_CLASS instance, pid) from `xprop -id <win> WM_CLASS _NET_WM_PID` output."""
+    m, p = re.search(r'WM_CLASS\(STRING\) = "([^"]*)"', info), re.search(r"_NET_WM_PID\(CARDINAL\) = (\d+)", info)
+    return (m.group(1).lower() if m else None), (int(p.group(1)) if p else None)
+
+
+_front_warned = set()
+
+
+def front_app():
+    """(app id, pid) of the app in front: the bundle id on macOS, the window's WM_CLASS on Linux (X11,
+    via xprop; XWayland apps work too). (None, None) when it can't be told, e.g. a native Wayland window."""
+    if IS_MAC:
+        asn = subprocess.run(["lsappinfo", "front"], capture_output=True, text=True, timeout=2).stdout.strip()
+        return parse_lsappinfo(subprocess.run(["lsappinfo", "info", "-only", "bundleid", "-only", "pid", asn],
+                                              capture_output=True, text=True, timeout=2).stdout)
+    why = "no X display (DISPLAY unset)" if not os.environ.get("DISPLAY") else "xprop is not installed" if not shutil.which("xprop") else None
+    if why:
+        if why not in _front_warned:
+            _front_warned.add(why); log.info("can't tell which app is in front: %s", why)
+        return None, None
+    root = subprocess.run(["xprop", "-root", "_NET_ACTIVE_WINDOW"], capture_output=True, text=True, timeout=2).stdout
+    m = re.search(r"window id # (0x[0-9a-f]+)", root)
+    if not m or int(m.group(1), 16) == 0:
+        return None, None
+    return parse_xprop(subprocess.run(["xprop", "-id", m.group(1), "WM_CLASS", "_NET_WM_PID"],
+                                      capture_output=True, text=True, timeout=2).stdout)
 
 
 def command_clip(cmd, worked, payload):
@@ -214,7 +272,9 @@ class Device:
 
     @staticmethod
     def usb_ports():
-        return sorted(glob.glob("/dev/cu.usbmodem*"))
+        if IS_MAC:
+            return sorted(glob.glob("/dev/cu.usbmodem*"))
+        return sorted(glob.glob("/dev/ttyACM*") + glob.glob("/dev/ttyUSB*"))   # native USB / USB-serial chip
 
     def _targets(self):
         if os.environ.get("DESKBUDDY_PORT"):
@@ -382,7 +442,7 @@ class Calendar:
 # CLAUDE_CONFIG_DIR=~/.claude-<name>. Personal is the plain default everywhere in the bridge; another
 # account's Chat/Cowork sessions are "app:<account>:<name>" and its usage keys "<account>:five_hour".
 PERSONAL = "personal"
-APP_SUPPORT = os.path.expanduser("~/Library/Application Support")
+APP_SUPPORT = os.path.expanduser("~/Library/Application Support") if IS_MAC else XDG_CONFIG   # holds Claude*/
 
 
 def account_of_config(path):
@@ -419,7 +479,7 @@ class Focus:
     which copy it came from (its file is in that copy's data folder); "null" (no Code session
     showing) doesn't, so it's put down to the copy in front, or the one that was in front last."""
 
-    LOGS = os.path.expanduser("~/Library/Logs/Claude")
+    LOGS = os.path.expanduser("~/Library/Logs/Claude") if IS_MAC else os.path.join(XDG_CONFIG, "Claude", "logs")
     SUPPORT = APP_SUPPORT                 # Claude/ (personal), Claude-Work/ ... each with claude-code-sessions/
     FOCUS_RE = re.compile(r"setFocusedSession: sessionId=(local_[0-9a-f-]+|null)")
 
@@ -462,14 +522,12 @@ class Focus:
         if account:
             self.last_account = account
 
-    def _front_account(self, info):
-        """From `lsappinfo info -only bundleid -only pid` output: the Claude copy in front, or None."""
-        if "com.anthropic.claudefordesktop" not in info:
+    def _front_account(self, app, pid):
+        """From front_app()'s (app id, pid): the Claude copy in front, or None."""
+        if app not in CLAUDE_APP_IDS:
             return None
-        m = re.search(r'"pid"=(\d+)', info)
-        if not m:
+        if not pid:
             return PERSONAL
-        pid = int(m.group(1))
         if pid not in self._pids:
             if len(self._pids) > 50: self._pids.clear()
             self._pids[pid] = account_of_pid(pid)
@@ -495,12 +553,9 @@ class Focus:
             if hits: self._apply(hits[-1])
 
     def _run(self):
-        import subprocess
         while True:
             try:
-                info = subprocess.run(["lsappinfo", "info", "-only", "bundleid", "-only", "pid", subprocess.run(["lsappinfo", "front"], capture_output=True, text=True).stdout.strip()],
-                                      capture_output=True, text=True, timeout=2).stdout
-                self.set_front(self._front_account(info))
+                self.set_front(self._front_account(*front_app()))
                 self._poll_log()
             except Exception as e:
                 log.info("focus check failed: %s", e)
@@ -569,16 +624,24 @@ class Sounds:
                 return False
             if self.proc and self.proc.poll() is None:
                 self.proc.terminate()                         # one voice at a time
-            try:
-                self.proc = subprocess.Popen(["afplay", "-v", str(cfg.get("volume", 1.0)), path],
-                                             stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-            except Exception as e:
-                log.info("afplay failed: %s", e); return False
+            if not self._spawn(cfg.get("volume", 1.0), path):
+                return False
             self.last_any = self.last_at[moment] = now
             self.last_pick[moment] = k
             log.info("sound %s %s", moment, k)
             return True
 
+
+    def _spawn(self, volume, path):
+        """Start the sound player (caller holds the lock and has stopped the last voice)."""
+        cmd = player_cmd(volume, path)
+        if not cmd:
+            log.info("no sound player found (install pipewire, pulseaudio-utils or alsa-utils)"); return False
+        try:
+            self.proc = subprocess.Popen(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            return True
+        except Exception as e:
+            log.info("%s failed: %s", cmd[0], e); return False
 
     def play_gag(self, event, force=False):
         """The board started a gag (event "tap_<gag>_<mood>"): play its sound in step with the drawings,
@@ -612,10 +675,8 @@ class Sounds:
             volume = self.settings().get("volume", 1.0)          # read now, so a just-moved slider counts
             if self.proc and self.proc.poll() is None:
                 self.proc.terminate()                         # one voice at a time
-            try:
-                self.proc = subprocess.Popen(["afplay", "-v", str(volume), path], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-            except Exception as e:
-                log.info("afplay failed: %s", e); return
+            if not self._spawn(volume, path):
+                return
             self.last_any = time.time()
             log.info("sound gag %s (volume %s)", gag, volume)
 
@@ -1499,9 +1560,7 @@ class SlackWatch:
         """Is Slack the app you're using right now? (Then a plane is just noise, and a VIP message you're
         reading as it lands shouldn't get the whole letter routine.)"""
         try:
-            asn = subprocess.run(["lsappinfo", "front"], capture_output=True, text=True, timeout=2).stdout.strip()
-            out = subprocess.run(["lsappinfo", "info", "-only", "bundleID", asn], capture_output=True, text=True, timeout=2).stdout
-            return "com.tinyspeck.slackmacgap" in out
+            return front_app()[0] in SLACK_APP_IDS
         except Exception:
             return False
 

@@ -25,7 +25,7 @@ You’ll need:
 
 - A **Waveshare / SpotPear ESP32-S3-LCD-1.3** prism display. The one used here is the **ESP32-S3-LCD-1.3-C** option from [this listing](https://www.aliexpress.com/item/1005009887388696.html). Keep the stock case if you want to use the [3D-printable monitor mount](enclosure/print/).
 - A **USB-C data cable** for the first flash.
-- A **Mac** to run the bridge, and **Claude Code**. The Claude desktop app is optional and adds Chat and Cowork status.
+- A **Mac** or a **Linux** machine to run the bridge, and **Claude Code**. On a Mac, the Claude desktop app is optional and adds Chat and Cowork status (see [Running the bridge on Linux](#running-the-bridge-on-linux) for what's different there).
 - **Python 3**, [PlatformIO](https://platformio.org/) (`brew install platformio`), and the Xcode command line tools (`xcode-select --install`).
 
 ```bash
@@ -33,10 +33,20 @@ git clone https://github.com/csimpkins22/desk-buddy.git
 cd desk-buddy
 ```
 
-1. **Flash the display.** Plug it in and run `tools/flash.sh`. The script paces the upload because this board’s USB-serial chip can drop bytes during a standard PlatformIO upload on macOS.
-2. **Install the Mac bridge.** Run `tools/install_bridge.sh`. It installs the bridge and a helper under `~/.desk-buddy`. If you use the Claude desktop app, allow `deskbuddy-appwatch` under **System Settings → Privacy & Security → Accessibility** so it can read Chat and Cowork status.
+1. **Flash the display.** Plug it in and run `tools/flash.sh`. The script paces the upload because this board’s USB-serial chip can drop bytes during a standard PlatformIO upload on macOS. It works the same on Linux, where the board shows up as `/dev/ttyACM*` (your user needs to be in the `dialout` group).
+2. **Install the bridge.** Run `tools/install_bridge.sh`. On Linux it runs `tools/install_bridge_linux.sh` instead (see below). It installs the bridge and a helper under `~/.desk-buddy`. If you use the Claude desktop app, allow `deskbuddy-appwatch` under **System Settings → Privacy & Security → Accessibility** so it can read Chat and Cowork status.
 3. **Connect Claude Code.** Run `python3 tools/install_hooks.py`. This backs up `~/.claude/settings.json`, keeps your existing hooks, and adds the session hooks and usage status line. Start a Claude Code session and Lump should wake up.
 4. **Set up Wi-Fi if you want clips or wireless updates.** Leave the USB cable connected and run `~/.desk-buddy/venv/bin/python tools/wifi_setup.py`. Use a 2.4 GHz network. The script sends the password directly to the board over USB. Once Lump shows up as `lump.local`, you can power him from a USB charger or a monitor port and update him with `python3 tools/ota.py`.
+
+### Running the bridge on Linux
+
+`tools/install_bridge.sh` sees Linux and installs the bridge as a systemd user service (`deskbuddy-bridge.service`). It uses the same `~/.desk-buddy` folder and the same hooks as on a Mac. Remove it with `tools/install_bridge.sh --uninstall`. What's different:
+
+- **USB:** the board shows up as `/dev/ttyACM*` or `/dev/ttyUSB*`. Your user needs to be in the `dialout` group (`uucp` on Arch).
+- **Sound:** played with `pw-play` (PipeWire), falling back to `paplay` and then `aplay`.
+- **Which app is in front:** read with `xprop`, so this needs an X11 session (or apps running under XWayland). Without it the bridge can't tell you've looked at a finished session, so his "check me" sparkle lasts until you reply there, or for 15 minutes.
+- **Chat and Cowork:** not yet. The Swift app watcher is macOS-only, so only Claude Code sessions change his mood. Code sessions in the Linux desktop app do work: the bridge reads `~/.config/Claude` to see which session is on screen.
+- The menu bar Lump (`tools/lumpbar`) is macOS-only.
 
 ### Calendar, Slack, and sound
 
@@ -94,7 +104,7 @@ When you’re happy with the result, bake it with `python3 tools/export_frames.p
 
 | Path | What’s there |
 |---|---|
-| [`tools/buddy_bridge.py`](tools/buddy_bridge.py) | The Mac bridge. It combines Claude’s session events and optional inputs into a state for the display. |
+| [`tools/buddy_bridge.py`](tools/buddy_bridge.py) | The bridge (macOS and Linux). It combines Claude’s session events and optional inputs into a state for the display. |
 | [`tools/appwatch/`](tools/appwatch/) | The Swift helper that reads Chat and Cowork status. |
 | [`firmware/src/main.cpp`](firmware/src/main.cpp) and [`firmware/src/vec.h`](firmware/src/vec.h) | The frame player, drawing code, and device protocol. |
 | [`tools/export_frames.py`](tools/export_frames.py) | The frame exporter and renderer checks. |
