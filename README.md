@@ -25,7 +25,7 @@ You’ll need:
 
 - A **Waveshare / SpotPear ESP32-S3-LCD-1.3** prism display. The one used here is the **ESP32-S3-LCD-1.3-C** option from [this listing](https://www.aliexpress.com/item/1005009887388696.html). Keep the stock case if you want to use the [3D-printable monitor mount](enclosure/print/).
 - A **USB-C data cable** for the first flash.
-- A **Mac** or a **Linux** machine to run the bridge, and **Claude Code**. On a Mac, the Claude desktop app is optional and adds Chat and Cowork status (see [Running the bridge on Linux](#running-the-bridge-on-linux) for what's different there).
+- A **Mac** or a **Linux** machine to run the bridge, and **Claude Code**. The Claude desktop app is optional and adds Chat (and on a Mac, Cowork) status and your usage limits (see [Running the bridge on Linux](#running-the-bridge-on-linux) for what's different there).
 - **Python 3**, [PlatformIO](https://platformio.org/) (`brew install platformio`), and the Xcode command line tools (`xcode-select --install`).
 
 ```bash
@@ -40,12 +40,21 @@ cd desk-buddy
 
 ### Running the bridge on Linux
 
-`tools/install_bridge.sh` sees Linux and installs the bridge as a systemd user service (`deskbuddy-bridge.service`). It uses the same `~/.desk-buddy` folder and the same hooks as on a Mac. Remove it with `tools/install_bridge.sh --uninstall`. What's different:
+`tools/install_bridge.sh` sees Linux and installs the bridge and the app watcher as systemd user services (`deskbuddy-bridge.service`, `deskbuddy-appwatch.service`). It uses the same `~/.desk-buddy` folder and the same hooks as on a Mac. Remove it with `tools/install_bridge.sh --uninstall`. What's different:
 
 - **USB:** the board shows up as `/dev/ttyACM*` or `/dev/ttyUSB*`. Your user needs to be in the `dialout` group (`uucp` on Arch).
 - **Sound:** played with `pw-play` (PipeWire), falling back to `paplay` and then `aplay`.
 - **Which app is in front:** read with `xprop`, so this needs an X11 session (or apps running under XWayland). Without it the bridge can't tell you've looked at a finished session, so his "check me" sparkle lasts until you reply there, or for 15 minutes.
-- **Chat and Cowork:** not yet. The Swift app watcher is macOS-only, so only Claude Code sessions change his mood. Code sessions in the Linux desktop app do work: the bridge reads `~/.config/Claude` to see which session is on screen.
+- **Chat status and usage:** [`tools/appwatch_linux.py`](tools/appwatch_linux.py) reads two things:
+  - **The app's accessibility tree, over AT-SPI.** This gives him almost everything. A responding chat (its **Stop response** button, "Claude is responding") makes him work, and he celebrates when it finishes. A chat still running in the sidebar keeps him busy while you look at another one. **Allow**/**Deny** buttons mean he needs you. The **Usage** label sets his colour. There's no permission to grant, but the app only shows its pages to the watcher when started with `--force-renderer-accessibility`.
+  - **The app's desktop notifications, on the D-Bus session bus.** When the Claude window is hidden (on another i3 workspace, say), Chromium stops updating its tree, so a chat that stops to ask you something still looks busy. The app does send a "Claude needs your input to continue" notification, though. When the watcher sees one, he shows he needs you until you next bring that Claude window to the front. Then the tree takes over again.
+- **Starting Claude with the flag:** the installer adds it to the app's launcher, `~/.local/share/applications/com.anthropic.Claude.desktop`. It also removes the launcher's `X-Claude-Generated=true` line, so the app stops rewriting the file. After installing, quit Claude and start it again from its launcher. After an app update, run the installer again to pick up any new launcher actions. If you start Claude some other way, for example from dmenu, put a small wrapper on your `PATH` ahead of `/usr/bin`, such as `~/bin/claude-desktop`:
+  ```sh
+  #!/bin/sh
+  exec /usr/lib/claude-desktop/claude-desktop --force-renderer-accessibility "$@"
+  ```
+  The installer warns you if the running Claude doesn't have the flag. The Linux app has no Cowork.
+- **Code sessions** in the Linux desktop app work as on a Mac: the bridge reads `~/.config/Claude` to see which session is on screen.
 - The menu bar Lump (`tools/lumpbar`) is macOS-only.
 
 ### Calendar, Slack, and sound
@@ -105,7 +114,8 @@ When you’re happy with the result, bake it with `python3 tools/export_frames.p
 | Path | What’s there |
 |---|---|
 | [`tools/buddy_bridge.py`](tools/buddy_bridge.py) | The bridge (macOS and Linux). It combines Claude’s session events and optional inputs into a state for the display. |
-| [`tools/appwatch/`](tools/appwatch/) | The Swift helper that reads Chat and Cowork status. |
+| [`tools/appwatch/`](tools/appwatch/) | The Swift helper that reads Chat and Cowork status on a Mac. |
+| [`tools/appwatch_linux.py`](tools/appwatch_linux.py) | Its Linux counterpart: the app's accessibility tree over AT-SPI, plus its desktop notifications. |
 | [`firmware/src/main.cpp`](firmware/src/main.cpp) and [`firmware/src/vec.h`](firmware/src/vec.h) | The frame player, drawing code, and device protocol. |
 | [`tools/export_frames.py`](tools/export_frames.py) | The frame exporter and renderer checks. |
 | [`design/device/`](design/device/) | The Blender model and video scripts. The model uses the real dimensions of the prism and plays Lump’s actual animations on its screen. |

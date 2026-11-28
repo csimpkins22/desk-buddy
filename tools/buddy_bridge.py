@@ -1174,7 +1174,9 @@ class Buddy:
                 w = (rl or {}).get(window)
                 if isinstance(w, dict) and w.get("used_percentage") is not None:
                     old = self.usage.get(key, {})
-                    resets = w.get("resets_at") or (old.get("resets") if source == "app" else None)
+                    # the app's label has no machine-readable reset time: keep the status line's, if still ahead
+                    keep = old.get("resets") if source == "app" and (old.get("resets") or 0) > time.time() else None
+                    resets = w.get("resets_at") or keep
                     new = {"pct": float(w["used_percentage"]), "resets": resets, "t": time.time(), "source": source}
                     changed |= old.get("pct") != new["pct"]
                     self.usage[key] = new
@@ -1378,7 +1380,11 @@ class AppPages:
     Sidebar status badges cover conversations that aren't on screen; a page that leaves the screen
     while working gets a short expiry.
 
-    The helper reports {"trusted", "copies": [{"account", "pages", "sidebar", "tabs", "labels"}, ...]},
+    On Linux the app stops updating a hidden window's tree (another i3 workspace, say), so the
+    helper also reports the app's desktop notifications ("notices"): one that says it needs you
+    counts as an alert for that conversation until you've had that copy of the app in front.
+
+    The helper reports {"trusted", "copies": [{"account", "pages", "sidebar", "tabs", "labels", "notices"}, ...]},
     one entry per running copy of the app. (An older helper sent one copy's fields at the top level:
     that's read as the personal copy.) A copy that stops being reported (quit) counts as empty."""
 
@@ -1388,7 +1394,9 @@ class AppPages:
     STOP_BTN = re.compile(r"^stop (response|generating)$", re.I)
     NEEDS_BTN = re.compile(r"\b(allow|approve|deny|don.?t allow|reject|decline)\b", re.I)
     WORK_STATUS = re.compile(r"^(claude is (responding|thinking)|running a command.*|working…?|running|thinking|responding)$", re.I)
-    USAGE_LABEL = re.compile(r"^usage:\s*(.+?):\s*(\d+(?:\.\d+)?)\s*%", re.I)
+    # "Usage: Weekly · all models: 25%, Resets Mon 8:00 AM" or "Usage: 13% of 5-hour limit, Resets at 9:40 PM"
+    USAGE_LABEL = re.compile(r"^usage:\s*(?:(?P<w1>.+?):\s*(?P<p1>\d+(?:\.\d+)?)\s*%|(?P<p2>\d+(?:\.\d+)?)\s*%\s*of\s*(?P<w2>.+?)\s*limit)", re.I)
+    NOTICE_NEEDS = re.compile(r"needs your (input|approval|permission|answer)|waiting for (your )?(input|approval|answer|permission)", re.I)
     TAB_NEEDS = re.compile(r"awaiting|needs you|needs your", re.I)
     TAB_WORK = re.compile(r"working|running|responding|thinking", re.I)
     NEEDS_TEXT = re.compile(r"asking a question|awaiting (answer|approval|permission|response)|needs (approval|permission|an answer)|approval needed|waiting for (your )?(approval|answer|permission)", re.I)
@@ -1396,6 +1404,7 @@ class AppPages:
     def __init__(self, buddy):
         self.buddy, self.trusted, self.seen = buddy, None, 0.0
         self.last, self.tabs, self.on_screen = {}, {}, {}   # per account: page states, mode tabs, names on screen
+        self.looked = {}                                    # per account: when that copy was last seen in front
 
     @property
     def visible(self):
@@ -1430,17 +1439,26 @@ class AppPages:
         """One copy of the app (one account)."""
         prefix = "" if acct == PERSONAL else acct + ":"
         last = self.last.setdefault(acct, {})
+        focus = getattr(self.buddy, "focus", None)
+        if focus is not None and getattr(focus, "front", False) and getattr(focus, "account", None) in (None, acct):
+            self.looked[acct] = time.time()
         tabs = snap.get("tabs") or []
         if tabs != self.tabs.get(acct, []):        # logged to learn what the mode tabs announce
             self.tabs[acct] = tabs
             log.info("app tabs%s: %s", "" if acct == PERSONAL else " (%s)" % acct, " | ".join(tabs))
         self.on_screen[acct] = {prefix + self.name(t) for t in (snap.get("pages") or {})}
-        # usage ring in the app, e.g. "Usage: Weekly · all models: 25%, Resets Mon 8:00 AM"
+        # usage ring in the app (see USAGE_LABEL)
+        # (one per window: the app can show the same one twice, one of them not yet refreshed)
+        rl = {}
         for lab in snap.get("labels") or []:
             m = self.USAGE_LABEL.match(lab)
             if m:
-                key = "seven_day" if re.search(r"week", m.group(1), re.I) else "five_hour"
-                self.buddy.set_usage({key: {"used_percentage": float(m.group(2)), "resets_at": None}}, source="app", account=acct)
+                key = "seven_day" if re.search(r"week", m["w1"] or m["w2"], re.I) else "five_hour"
+                pct = float(m["p1"] or m["p2"])
+                if pct > rl.get(key, {}).get("used_percentage", -1):
+                    rl[key] = {"used_percentage": pct, "resets_at": None}
+        for key, w in rl.items():
+            self.buddy.set_usage({key: w}, source="app", account=acct)
         states = {}
         def bump(name, st):
             rank = {"working": 1, "alert": 2}
@@ -1462,6 +1480,14 @@ class AppPages:
             n = "section " + sec.strip()
             if self.NEEDS_TEXT.search(st) or self.TAB_NEEDS.search(st): bump(n, "alert")
             elif self.WORK_STATUS.match(st.strip()) or self.TAB_WORK.search(st): bump(n, "working")
+        # a notification that it needs you, sent after you last had this copy in front (its window may
+        # be hidden, so its tree no longer changes): titled with the conversation's name
+        for note in snap.get("notices") or []:
+            if isinstance(note, dict) and (note.get("t") or 0) > self.looked.get(acct, 0) \
+                    and self.NOTICE_NEEDS.search(note.get("body") or ""):
+                n = self.name(note.get("title") or "")
+                states.setdefault(n, None)
+                bump(n, "alert")
         for r in snap.get("sidebar") or []:
             n = r.get("row") or "Claude"
             st = r.get("status", "")

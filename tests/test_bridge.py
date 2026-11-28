@@ -650,6 +650,15 @@ class TwoAccounts(BridgeTest):
         self.assertEqual(self.b.usage["work:five_hour"]["pct"], 85)
         self.assertAlmostEqual(self.b.usage_frac(NOON), 0.85)
 
+    def test_app_reading_keeps_only_a_reset_time_still_ahead(self):
+        self.b.set_usage({"seven_day": {"used_percentage": 30, "resets_at": NOON + 3600}})
+        self.b.set_usage({"seven_day": {"used_percentage": 31, "resets_at": None}}, source="app")
+        self.assertEqual(self.b.usage["seven_day"]["resets"], NOON + 3600)
+        self.clock.t = NOON + 7200                            # the status line's reset time has passed
+        self.b.set_usage({"seven_day": {"used_percentage": 2, "resets_at": None}}, source="app")
+        self.assertIsNone(self.b.usage["seven_day"]["resets"])
+        self.assertAlmostEqual(self.b.usage_frac(NOON + 7200), 0.02)       # the new reading counts
+
     def test_each_copy_of_the_app_has_its_own_chats(self):
         self.pages.snapshot({"trusted": True, "copies": [self.copy("personal", "Plans - Claude"),
                                                          self.copy("work", "Plans - Claude", buttons=["Stop response"])]})
